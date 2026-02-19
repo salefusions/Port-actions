@@ -1,0 +1,139 @@
+name: Sync Swarmia metrics to Port
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync Swarmia metrics
+        env:
+          SWARMIA_API_TOKEN: ${{ secrets.SWARMIA_API_TOKEN }}
+          PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
+          PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+        run: |
+          python3 - <<'EOF'
+          import csv
+          import io
+          import json
+          import os
+          import re
+          import urllib.request
+          import urllib.error
+
+          SWARMIA_TOKEN = os.environ["SWARMIA_API_TOKEN"]
+          PORT_CLIENT_ID = os.environ["PORT_CLIENT_ID"]
+          PORT_CLIENT_SECRET = os.environ["PORT_CLIENT_SECRET"]
+          PORT_BASE_URL = "https://api.getport.io"
+          SWARMIA_BASE_URL = "https://app.swarmia.com/api/v0"
+          BLUEPRINT = "engineering_metric"
+
+          def slugify(text):
+              return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+          def parse_number(value):
+              if not value or not value.strip():
+                  return None
+              cleaned = value.strip().rstrip("%")
+              try:
+                  return float(cleaned)
+              except ValueError:
+                  return None
+
+          def get_port_token():
+              data = json.dumps({
+                  "clientId": PORT_CLIENT_ID,
+                  "clientSecret": PORT_CLIENT_SECRET
+              }).encode()
+              req = urllib.request.Request(
+                  f"{PORT_BASE_URL}/v1/auth/access_token",
+                  data=data, method="POST"
+              )
+              req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req) as resp:
+                  return json.loads(resp.read())["accessToken"]
+
+          def upsert_entity(token, entity):
+              url = f"{PORT_BASE_URL}/v1/blueprints/{BLUEPRINT}/entities?upsert=true&merge=true"
+              req = urllib.request.Request(
+                  url, json.dumps(entity).encode(), method="POST"
+              )
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Content-Type", "application/json")
+              try:
+                  urllib.request.urlopen(req)
+                  print(f"  OK  {entity['identifier']}")
+              except urllib.error.HTTPError as e:
+                  print(f"  ERR {entity['identifier']}: {e.code} {e.read().decode()}")
+
+          def fetch_csv(endpoint, timeframe):
+              url = f"{SWARMIA_BASE_URL}/{endpoint}?timeframe={timeframe}"
+              req = urllib.request.Request(url)
+              req.add_header("Authorization", f"Bearer {SWARMIA_TOKEN}")
+              with urllib.request.urlopen(req) as resp:
+                  return list(csv.DictReader(io.StringIO(resp.read().decode("utf-8-sig"))))
+
+          token = get_port_token()
+
+          for timeframe in ["last_30_days", "last_7_days"]:
+              window = "30d" if timeframe == "last_30_days" else "7d"
+
+              print(f"\n--- DORA metrics ({window}) ---")
+              for row in fetch_csv("reports/dora", timeframe):
+                  end_date = row.get("End Date", "").strip()
+                  start_date = row.get("Start Date", "").strip()
+                  upsert_entity(token, {
+                      "identifier": f"swarmia-dora-{window}-{end_date}",
+                      "title": f"DORA metrics ({window}) - {end_date}",
+                      "properties": {
+                          "source": "swarmia",
+                          "category": "dora",
+                          "window": window,
+                          "start_date": f"{start_date}T00:00:00Z",
+                          "end_date": f"{end_date}T00:00:00Z",
+                          "deployment_frequency": parse_number(row.get("Deployment Frequency (per day)")),
+                          "change_lead_time_minutes": parse_number(row.get("Change Lead Time Minutes")),
+                          "change_failure_rate": parse_number(row.get("Change Failure Rate (%)")),
+                          "mttr_minutes": parse_number(row.get("Mean Time to Recovery Minutes")),
+                          "deployment_count": parse_number(row.get("Deployment Count")),
+                      },
+                      "relations": {}
+                  })
+
+              print(f"\n--- PR metrics ({window}) ---")
+              for row in fetch_csv("reports/pullRequests", timeframe):
+                  team = row.get("Team", "").strip()
+                  if not team:
+                      continue
+                  end_date = row.get("End Date", "").strip()
+                  start_date = row.get("Start Date", "").strip()
+                  team_slug = slugify(team)
+                  upsert_entity(token, {
+                      "identifier": f"swarmia-pr-{team_slug}-{window}-{end_date}",
+                      "title": f"{team} - PR metrics ({window})",
+                      "properties": {
+                          "source": "swarmia",
+                          "category": "pull_request",
+                          "window": window,
+                          "start_date": f"{start_date}T00:00:00Z",
+                          "end_date": f"{end_date}T00:00:00Z",
+                          "team_name": team,
+                          "cycle_time_seconds": parse_number(row.get("Cycle Time (s)")),
+                          "review_rate": parse_number(row.get("Review Rate (%)")),
+                          "time_to_first_review_seconds": parse_number(row.get("Time to first review (s)")),
+                          "prs_merged_per_week": parse_number(row.get("PRs merged / week")),
+                          "merge_time_seconds": parse_number(row.get("Merge Time (s)")),
+                          "prs_in_progress": parse_number(row.get("PRs in Progress")),
+                          "contributors": parse_number(row.get("Contributors")),
+                          "review_time_seconds": parse_number(row.get("Review Time (s)")),
+                      },
+                      "relations": {
+                          "team": team_slug
+                      }
+                  })
+
+          print("\nSync complete.")
+          EOF
