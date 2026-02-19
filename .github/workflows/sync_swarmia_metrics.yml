@@ -56,6 +56,16 @@ jobs:
               with urllib.request.urlopen(req) as resp:
                   return json.loads(resp.read())["accessToken"]
 
+          def check_team_exists(token, team_id):
+              url = f"{PORT_BASE_URL}/v1/blueprints/_team/entities/{team_id}"
+              req = urllib.request.Request(url, method="GET")
+              req.add_header("Authorization", f"Bearer {token}")
+              try:
+                  urllib.request.urlopen(req)
+                  return True
+              except urllib.error.HTTPError:
+                  return False
+
           def upsert_entity(token, entity):
               url = f"{PORT_BASE_URL}/v1/blueprints/{BLUEPRINT}/entities?upsert=true&merge=true"
               req = urllib.request.Request(
@@ -111,6 +121,12 @@ jobs:
                   end_date = row.get("End Date", "").strip()
                   start_date = row.get("Start Date", "").strip()
                   team_slug = slugify(team)
+
+                  relations = {}
+                  if check_team_exists(token, team_slug):
+                      relations["team"] = team_slug
+                      print(f"  Linked team: {team_slug}")
+
                   upsert_entity(token, {
                       "identifier": f"swarmia-pr-{team_slug}-{window}-{end_date}",
                       "title": f"{team} - PR metrics ({window})",
@@ -130,9 +146,7 @@ jobs:
                           "contributors": parse_number(row.get("Contributors")),
                           "review_time_seconds": parse_number(row.get("Review Time (s)")),
                       },
-                      "relations": {
-                          "team": team_slug
-                      }
+                      "relations": relations
                   })
 
           print("\nSync complete.")
